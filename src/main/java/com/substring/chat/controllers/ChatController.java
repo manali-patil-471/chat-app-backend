@@ -1,9 +1,9 @@
 package com.substring.chat.controllers;
 
 import com.substring.chat.entities.Message;
-import com.substring.chat.entities.ModerationAlert;
 import com.substring.chat.entities.Room;
 import com.substring.chat.entities.User;
+import com.substring.chat.playload.DeleteRequest;
 import com.substring.chat.playload.EditRequest;
 import com.substring.chat.playload.MessageRequest;
 import com.substring.chat.playload.SocketEventPayload;
@@ -11,21 +11,22 @@ import com.substring.chat.repositories.RoomRepository;
 import com.substring.chat.repositories.UserRepository;
 import com.substring.chat.services.EmailService;
 import com.substring.chat.services.ModerationService;
+import com.substring.chat.services.RoomConnectionService;
+import com.substring.chat.services.SessionAuthService;
+import org.springframework.context.event.EventListener;
 import org.springframework.messaging.handler.annotation.DestinationVariable;
 import org.springframework.messaging.handler.annotation.MessageMapping;
-import org.springframework.messaging.handler.annotation.SendTo;
+import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Controller;
+import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 
 @Controller
@@ -36,19 +37,23 @@ public class ChatController {
     private final SimpMessagingTemplate template;
     private final EmailService emailService;
     private final ModerationService moderationService;
-
-    private static final Map<String, Set<String>> onlineUsers = new HashMap<>();
+    private final SessionAuthService sessionAuthService;
+    private final RoomConnectionService roomConnectionService;
 
     public ChatController(RoomRepository roomRepository,
                           UserRepository userRepository,
                           SimpMessagingTemplate template,
                           EmailService emailService,
-                          ModerationService moderationService) {
+                          ModerationService moderationService,
+                          SessionAuthService sessionAuthService,
+                          RoomConnectionService roomConnectionService) {
         this.roomRepository = roomRepository;
         this.userRepository = userRepository;
         this.template = template;
         this.emailService = emailService;
         this.moderationService = moderationService;
+        this.sessionAuthService = sessionAuthService;
+        this.roomConnectionService = roomConnectionService;
     }
 
     @MessageMapping("/sendMessage/{roomId}")
@@ -56,10 +61,10 @@ public class ChatController {
                             MessageRequest request) {
 
         Room room = getRoom(roomId);
-        User sender = getUser(request.getSender());
+        User sender = sessionAuthService.requireAuthenticatedUser(request.getSender(), request.getSessionToken());
 
         initializeRoomCollections(room);
-        assertCanSend(room, sender);
+        assertCanParticipate(room, sender);
 
         boolean isPrivate = request.isPrivateMessage() || hasText(request.getRecipient());
 
@@ -76,32 +81,26 @@ public class ChatController {
         template.convertAndSend("/topic/room/" + roomId, message);
     }
 
-    @MessageMapping("/blockStudent/{roomId}")
-    public void blockStudent(@DestinationVariable String roomId,
-                             String email) {
-
-        Room room = getRoom(roomId);
-        initializeRoomCollections(room);
-
-        room.getBlockedStudents().add(email);
-        room.getStudents().remove(email);
-
-        roomRepository.save(room);
-    }
-
     @MessageMapping("/startMeeting/{roomId}")
     public void startMeeting(@DestinationVariable String roomId,
-                             String teacherEmail) {
+                             Map<String, Object> payload) {
 
+        String teacherEmail = normalizeEmail(asString(payload.get("email")));
+        String sessionToken = asString(payload.get("sessionToken"));
+        User teacher = sessionAuthService.requireAuthenticatedUser(teacherEmail, sessionToken);
         Room room = getRoom(roomId);
 
-        if (!normalizeEmail(room.getTeacherEmail()).equals(normalizeEmail(teacherEmail))) {
+        if (!"TEACHER".equalsIgnoreCase(teacher.getRole())
+                || !normalizeEmail(room.getTeacherEmail()).equals(teacherEmail)) {
             throw new RuntimeException("Only teacher can start meeting");
         }
 
-        String link = "https://meet.jit.si/" + roomId + "-" + System.currentTimeMillis();
+        String link = hasText(room.getMeetingLink())
+                ? room.getMeetingLink()
+                : "https://meet.jit.si/" + roomId + "-" + System.currentTimeMillis();
 
         room.setMeetingActive(true);
+        room.setMeetingLink(link);
         roomRepository.save(room);
 
         if (room.getStudents() != null) {
@@ -115,28 +114,35 @@ public class ChatController {
 
     @MessageMapping("/stopMeeting/{roomId}")
     public void stopMeeting(@DestinationVariable String roomId,
-                            String teacherEmail) {
+                            Map<String, Object> payload) {
 
+        String teacherEmail = normalizeEmail(asString(payload.get("email")));
+        String sessionToken = asString(payload.get("sessionToken"));
+        User teacher = sessionAuthService.requireAuthenticatedUser(teacherEmail, sessionToken);
         Room room = getRoom(roomId);
 
-        if (!normalizeEmail(room.getTeacherEmail()).equals(normalizeEmail(teacherEmail))) {
+        if (!"TEACHER".equalsIgnoreCase(teacher.getRole())
+                || !normalizeEmail(room.getTeacherEmail()).equals(teacherEmail)) {
             throw new RuntimeException("Only teacher can stop meeting");
         }
 
         room.setMeetingActive(false);
-        template.convertAndSend("/topic/meeting/" + roomId, "ENDED");
+        room.setMeetingLink(null);
         roomRepository.save(room);
+        template.convertAndSend("/topic/meeting/" + roomId, "ENDED");
     }
 
     @MessageMapping("/edit/{roomId}")
     public void edit(@DestinationVariable String roomId,
                      EditRequest req) {
 
+        User requester = sessionAuthService.requireAuthenticatedUser(req.getUserEmail(), req.getSessionToken());
         Room room = getRoom(roomId);
         initializeRoomCollections(room);
 
         Message roomMessage = findMessage(room.getMessages(), req.getMessageId());
         if (roomMessage != null) {
+            assertMessageOwner(roomMessage, requester.getEmail());
             roomMessage.setContent(req.getContent());
             roomMessage.setEdited(true);
             roomRepository.save(room);
@@ -146,6 +152,7 @@ public class ChatController {
 
         Message privateMessage = findMessage(room.getPrivateMessages(), req.getMessageId());
         if (privateMessage != null) {
+            assertMessageOwner(privateMessage, requester.getEmail());
             privateMessage.setContent(req.getContent());
             privateMessage.setEdited(true);
             roomRepository.save(room);
@@ -159,22 +166,25 @@ public class ChatController {
 
     @MessageMapping("/delete/{roomId}")
     public void delete(@DestinationVariable String roomId,
-                       String messageId) {
+                       DeleteRequest request) {
 
+        User requester = sessionAuthService.requireAuthenticatedUser(request.getUserEmail(), request.getSessionToken());
         Room room = getRoom(roomId);
         initializeRoomCollections(room);
 
-        Message roomMessage = findMessage(room.getMessages(), messageId);
+        Message roomMessage = findMessage(room.getMessages(), request.getMessageId());
         if (roomMessage != null) {
-            room.getMessages().removeIf(m -> Objects.equals(m.getId(), messageId));
+            assertMessageOwner(roomMessage, requester.getEmail());
+            room.getMessages().removeIf(m -> Objects.equals(m.getId(), request.getMessageId()));
             roomRepository.save(room);
-            template.convertAndSend("/topic/delete/" + roomId, messageId);
+            template.convertAndSend("/topic/delete/" + roomId, request.getMessageId());
             return;
         }
 
-        Message privateMessage = findMessage(room.getPrivateMessages(), messageId);
+        Message privateMessage = findMessage(room.getPrivateMessages(), request.getMessageId());
         if (privateMessage != null) {
-            room.getPrivateMessages().removeIf(m -> Objects.equals(m.getId(), messageId));
+            assertMessageOwner(privateMessage, requester.getEmail());
+            room.getPrivateMessages().removeIf(m -> Objects.equals(m.getId(), request.getMessageId()));
             roomRepository.save(room);
             notifyPrivateParticipants(room, privateMessage, "PRIVATE_MESSAGE_DELETED",
                     "Private message deleted", "A private message was removed.");
@@ -185,10 +195,19 @@ public class ChatController {
     }
 
     @MessageMapping("/typing/{roomId}")
-    @SendTo("/topic/typing/{roomId}")
-    public Map<String, Object> typing(@DestinationVariable String roomId,
-                                      Map<String, Object> payload) {
-        return payload;
+    public void typing(@DestinationVariable String roomId,
+                       Map<String, Object> payload) {
+        String userEmail = normalizeEmail(asString(payload.get("user")));
+        String sessionToken = asString(payload.get("sessionToken"));
+
+        User user = sessionAuthService.requireAuthenticatedUser(userEmail, sessionToken);
+        Room room = getRoom(roomId);
+        assertCanParticipate(room, user);
+
+        template.convertAndSend("/topic/typing/" + roomId, Map.of(
+                "user", userEmail,
+                "typing", asBoolean(payload.get("typing"))
+        ));
     }
 
     @MessageMapping("/privateTyping/{roomId}")
@@ -199,8 +218,10 @@ public class ChatController {
 
         String senderEmail = normalizeEmail(asString(payload.get("sender")));
         String recipientEmail = normalizeEmail(asString(payload.get("recipient")));
-        boolean typing = Boolean.TRUE.equals(payload.get("typing"));
+        String sessionToken = asString(payload.get("sessionToken"));
+        boolean typing = asBoolean(payload.get("typing"));
 
+        sessionAuthService.requireAuthenticatedUser(senderEmail, sessionToken);
         validatePrivateParticipants(room, senderEmail, recipientEmail);
 
         SocketEventPayload event = SocketEventPayload.builder()
@@ -216,60 +237,84 @@ public class ChatController {
     }
 
     @MessageMapping("/join/{roomId}")
-    @SendTo("/topic/online/{roomId}")
-    public Set<String> join(@DestinationVariable String roomId,
-                            String email) {
+    public void join(@DestinationVariable String roomId,
+                     Map<String, Object> payload,
+                     SimpMessageHeaderAccessor headerAccessor) {
 
+        String email = normalizeEmail(asString(payload.get("email")));
+        String sessionToken = asString(payload.get("sessionToken"));
+        String sessionId = headerAccessor.getSessionId();
+
+        User user = sessionAuthService.requireAuthenticatedUser(email, sessionToken);
         Room room = getRoom(roomId);
+        assertCanParticipate(room, user);
 
-        if (isBlockedInRoom(room, email)) {
-            throw new RuntimeException("Blocked from this class");
-        }
-
-        onlineUsers.putIfAbsent(roomId, new HashSet<>());
-        onlineUsers.get(roomId).add(normalizeEmail(email));
-
-        return onlineUsers.get(roomId);
+        template.convertAndSend(
+                "/topic/online/" + roomId,
+                roomConnectionService.connectUser(roomId, email, sessionId)
+        );
     }
 
     @MessageMapping("/seen/{roomId}")
     public void seen(@DestinationVariable String roomId,
                      Map<String, Object> payload) {
 
+        String userEmail = normalizeEmail(asString(payload.get("user")));
+        String sessionToken = asString(payload.get("sessionToken"));
+        sessionAuthService.requireAuthenticatedUser(userEmail, sessionToken);
+
         Room room = getRoom(roomId);
         initializeRoomCollections(room);
 
         String messageId = asString(payload.get("messageId"));
-        String user = normalizeEmail(asString(payload.get("user")));
 
         Message roomMessage = findMessage(room.getMessages(), messageId);
         if (roomMessage != null) {
+            if (!canAccessLiveRoom(room, userEmail)) {
+                throw new RuntimeException("Access denied");
+            }
+
             roomMessage.setSeen(true);
             roomRepository.save(room);
             template.convertAndSend("/topic/seen/" + roomId, Map.of(
                     "messageId", messageId,
-                    "user", user
+                    "user", userEmail
             ));
             return;
         }
 
         Message privateMessage = findMessage(room.getPrivateMessages(), messageId);
         if (privateMessage != null) {
+            validatePrivateParticipants(room, privateMessage.getSender(), privateMessage.getRecipient());
+            if (!isPrivateParticipant(privateMessage, userEmail)) {
+                throw new RuntimeException("Access denied");
+            }
+
             privateMessage.setSeen(true);
             roomRepository.save(room);
 
             SocketEventPayload event = SocketEventPayload.builder()
                     .type("PRIVATE_MESSAGE_SEEN")
                     .roomId(roomId)
-                    .senderEmail(user)
-                    .recipientEmail(otherParticipant(privateMessage, user))
-                    .peerEmail(user)
+                    .senderEmail(userEmail)
+                    .recipientEmail(otherParticipant(privateMessage, userEmail))
+                    .peerEmail(userEmail)
                     .messageId(messageId)
                     .chatMessage(privateMessage)
                     .build();
 
             template.convertAndSend("/topic/notifications/" + topicKey(privateMessage.getSender()), event);
             template.convertAndSend("/topic/notifications/" + topicKey(privateMessage.getRecipient()), event);
+        }
+    }
+
+    @EventListener
+    public void handleDisconnect(SessionDisconnectEvent event) {
+        RoomConnectionService.PresenceSnapshot snapshot =
+                roomConnectionService.disconnectSession(event.getSessionId());
+
+        if (snapshot != null) {
+            template.convertAndSend("/topic/online/" + snapshot.roomId(), snapshot.users());
         }
     }
 
@@ -370,26 +415,38 @@ public class ChatController {
         String normalizedRecipient = normalizeEmail(recipientEmail);
 
         boolean teacherToStudent = normalizedTeacher.equals(normalizedSender)
-                && isMemberOrBlocked(room, normalizedRecipient);
+                && containsEmail(room.getStudents(), normalizedRecipient);
         boolean studentToTeacher = normalizedTeacher.equals(normalizedRecipient)
-                && isMemberOrBlocked(room, normalizedSender);
+                && containsEmail(room.getStudents(), normalizedSender);
 
         if (!(teacherToStudent || studentToTeacher)) {
-            throw new RuntimeException("Private messaging is only allowed between the teacher and class students");
-        }
-
-        if (!normalizedTeacher.equals(normalizedSender) && isBlockedInRoom(room, normalizedSender)) {
-            throw new RuntimeException("Blocked from this class");
+            throw new RuntimeException("Private messaging is only allowed between the teacher and active class students");
         }
     }
 
-    private void assertCanSend(Room room, User sender) {
-        if (!sender.isVerified()) {
+    private void assertCanParticipate(Room room, User user) {
+        initializeRoomCollections(room);
+
+        if (!user.isVerified()) {
             throw new RuntimeException("Verify your email first");
         }
 
-        if (isBlockedInRoom(room, sender.getEmail())) {
+        if (normalizeEmail(room.getTeacherEmail()).equals(normalizeEmail(user.getEmail()))) {
+            return;
+        }
+
+        if (containsEmail(room.getBlockedStudents(), user.getEmail())) {
             throw new RuntimeException("Blocked from this class");
+        }
+
+        if (!containsEmail(room.getStudents(), user.getEmail())) {
+            throw new RuntimeException("You are not approved for this class yet");
+        }
+    }
+
+    private void assertMessageOwner(Message message, String requesterEmail) {
+        if (!normalizeEmail(message.getSender()).equals(normalizeEmail(requesterEmail))) {
+            throw new RuntimeException("You can only modify your own messages");
         }
     }
 
@@ -400,7 +457,7 @@ public class ChatController {
         message.setRecipient(hasText(recipient) ? normalizeEmail(recipient) : null);
         message.setPrivateMessage(isPrivate);
         message.setContent(request.getContent());
-        message.setType(request.getType());
+        message.setType(hasText(request.getType()) ? request.getType() : "TEXT");
         message.setFileUrl(request.getFileUrl());
         message.setReplyTo(request.getReplyTo());
         message.setTimeStamp(LocalDateTime.now());
@@ -410,6 +467,10 @@ public class ChatController {
     private void initializeRoomCollections(Room room) {
         if (room.getBlockedStudents() == null) {
             room.setBlockedStudents(new ArrayList<>());
+        }
+
+        if (room.getStudents() == null) {
+            room.setStudents(new ArrayList<>());
         }
 
         if (room.getMessages() == null) {
@@ -457,13 +518,16 @@ public class ChatController {
                 : message.getSender();
     }
 
-    private boolean isMemberOrBlocked(Room room, String email) {
-        return containsEmail(room.getStudents(), email)
-                || containsEmail(room.getBlockedStudents(), email);
+    private boolean canAccessLiveRoom(Room room, String email) {
+        String normalizedEmail = normalizeEmail(email);
+        return normalizedEmail.equals(normalizeEmail(room.getTeacherEmail()))
+                || containsEmail(room.getStudents(), normalizedEmail);
     }
 
-    private boolean isBlockedInRoom(Room room, String email) {
-        return containsEmail(room.getBlockedStudents(), email);
+    private boolean isPrivateParticipant(Message message, String email) {
+        String normalizedEmail = normalizeEmail(email);
+        return normalizedEmail.equals(normalizeEmail(message.getSender()))
+                || normalizedEmail.equals(normalizeEmail(message.getRecipient()));
     }
 
     private boolean containsEmail(List<String> emails, String targetEmail) {
@@ -492,5 +556,13 @@ public class ChatController {
 
     private String asString(Object value) {
         return value == null ? "" : String.valueOf(value);
+    }
+
+    private boolean asBoolean(Object value) {
+        if (value instanceof Boolean booleanValue) {
+            return booleanValue;
+        }
+
+        return Boolean.parseBoolean(asString(value));
     }
 }

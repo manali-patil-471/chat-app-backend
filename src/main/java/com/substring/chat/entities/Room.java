@@ -36,6 +36,10 @@ public class Room {
     @Builder.Default
     private List<String> allowedStudents = new ArrayList<>();
 
+    // Students who requested access and are waiting for teacher approval
+    @Builder.Default
+    private List<String> pendingStudents = new ArrayList<>();
+
     // ✅ NEW: Blocked students
     @Builder.Default
     private List<String> blockedStudents = new ArrayList<>();
@@ -57,6 +61,9 @@ public class Room {
 
     // ✅ NEW: Meeting status
     private boolean meetingActive = false;
+
+    // The active meeting link so users can still join after refresh
+    private String meetingLink;
 
     // Class creation time
     private LocalDateTime createdAt = LocalDateTime.now();

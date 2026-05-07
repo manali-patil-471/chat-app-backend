@@ -34,6 +34,12 @@ public class User {
     @Builder.Default
     private boolean blocked = false;
 
+    // Lightweight session token issued after OTP verification
+    private String sessionToken;
+
+    // Session expiration used by REST and websocket actions
+    private LocalDateTime sessionExpiresAt;
+
     // Account creation time
     @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();

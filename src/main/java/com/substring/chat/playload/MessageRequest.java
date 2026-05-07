@@ -9,6 +9,7 @@ public class MessageRequest {
     private String roomId;
     private String recipient;
     private boolean privateMessage;
+    private String sessionToken;
 
     private String replyTo;
 
@@ -69,6 +70,14 @@ public class MessageRequest {
 
     public void setPrivateMessage(boolean privateMessage) {
         this.privateMessage = privateMessage;
+    }
+
+    public String getSessionToken() {
+        return sessionToken;
+    }
+
+    public void setSessionToken(String sessionToken) {
+        this.sessionToken = sessionToken;
     }
 
     public String getReplyTo() {

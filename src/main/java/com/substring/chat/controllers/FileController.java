@@ -10,9 +10,10 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/v1/files")
-@CrossOrigin(origins = {
+@CrossOrigin(originPatterns = {
         "http://localhost:5173",
-        "https://front-chat-vert.vercel.app"
+        "https://front-chat-vert.vercel.app",
+        "https://*.vercel.app"
 })
 public class FileController {
 
@@ -53,9 +54,8 @@ public class FileController {
             // Save file
             file.transferTo(destination);
 
-            // Return file URL
-            // Return file URL
-            String fileUrl = "https://chat-app-backend-po82.onrender.com/uploads/" + fileName;
+            // Return a relative file path so the frontend can resolve the current backend host safely.
+            String fileUrl = "/uploads/" + fileName;
 
             return ResponseEntity.ok(fileUrl);
         } catch (Exception e) {
